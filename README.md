@@ -95,6 +95,9 @@ columns have v1's names, and missing inputs become nulls. Image tokens are a `24
 per object (`tensor[int64, (24, 24)]`); spectra stay `nested<token: [int64]>` and scalars
 plain integers, as in v1.
 
+A worked example on real data is in `notebooks/lsdb_add_tokens.ipynb` (regenerate it with
+`uv run python scripts/build_lsdb_notebook.py`, then execute it with `jupyter nbconvert --execute`).
+
 ```python
 import lsdb
 from aion_hats.lsdb_tokenize import add_tokens
