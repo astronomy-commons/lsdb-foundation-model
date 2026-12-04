@@ -182,6 +182,10 @@ class TokenizeConfig:
         batch_size: rows per codec call inside a partition.
         device: explicit torch device, or ``None`` for the worker's own GPU.
         codec_factory: builds the codec manager on a device (a test double in tests).
+        cpu_threads: CPU threads for pyarrow and torch in each worker, or ``None`` for
+            automatic (see :func:`worker_cpu_threads`).
+        workers_per_host: number of Dask workers on each host (filled in by
+            :func:`add_tokens` from the client; used to share a host's cores).
     """
 
     specs: tuple[ModalitySpec, ...]
@@ -190,6 +194,8 @@ class TokenizeConfig:
     batch_size: int = 64
     device: str | None = None
     codec_factory: CodecFactory = default_codec_factory
+    cpu_threads: int | None = None
+    workers_per_host: tuple[tuple[str, int], ...] = ()
 
     def __dask_tokenize__(self):
         # Modality classes and the factory are not deterministically hashable by dask.
@@ -201,6 +207,8 @@ class TokenizeConfig:
             self.batch_size,
             self.device,
             f"{self.codec_factory.__module__}.{self.codec_factory.__qualname__}",
+            self.cpu_threads,
+            self.workers_per_host,
         )
 
     def output_types(self) -> dict[str, pa.DataType]:
@@ -357,6 +365,9 @@ class AionCodecPlugin(WorkerPlugin):
         self.name = "aion-hats-codecs-" + "-".join(s.name for s in config.specs)
 
     def setup(self, worker):
+        # pyarrow's pool is process-wide: set it before the first partition is read.
+        # torch's is per thread and is set by tokenize_frame on the task's own thread.
+        _apply_cpu_threads(worker_cpu_threads(self.config, worker))
         holder = get_worker_codecs(
             self.config.codec_factory, self.config.device, worker_key=worker.address
         )
@@ -366,6 +377,41 @@ class AionCodecPlugin(WorkerPlugin):
 # --------------------------------------------------------------------------------------
 # The partition function
 # --------------------------------------------------------------------------------------
+
+
+def worker_cpu_threads(config: TokenizeConfig, worker=None) -> int | None:
+    """CPU threads pyarrow and torch should use in this process, or ``None``: leave as is.
+
+    Dask starts worker processes with ``OMP_NUM_THREADS=1``, which pyarrow takes as its
+    thread pool size (partition reads were 3x slower), and torch runs tasks on one
+    intra-op thread (the real codec on CPU was ~5x slower). Outside a Dask worker
+    nothing is changed unless ``config.cpu_threads`` is set. Inside one, the budget is
+    the CPU affinity mask when it is smaller than the machine (``srun -c 32`` binds each
+    task to its cores), otherwise the host's cores divided by its number of workers.
+    """
+    if config.cpu_threads is not None:
+        return max(1, config.cpu_threads)
+    worker = worker if worker is not None else _current_worker()
+    if worker is None:
+        return None
+    total = os.cpu_count() or 1
+    affinity = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else total
+    if affinity < total:
+        return affinity
+    from distributed.comm import get_address_host
+
+    local = dict(config.workers_per_host).get(get_address_host(worker.address), 1)
+    return max(1, total // max(1, local))
+
+
+def _apply_cpu_threads(n: int | None) -> None:
+    """Set pyarrow's (process-wide) and torch's (per-thread) CPU thread counts."""
+    if n is None:
+        return
+    if pa.cpu_count() != n:
+        pa.set_cpu_count(n)
+    if torch.get_num_threads() != n:  # per OS thread: checked on every task
+        torch.set_num_threads(n)
 
 
 def _source_table(df: npd.NestedFrame, columns: list[str]) -> pa.Table:
@@ -391,6 +437,7 @@ def tokenize_frame(df: npd.NestedFrame, config: TokenizeConfig) -> npd.NestedFra
     """
     import nested_pandas as npd
 
+    _apply_cpu_threads(worker_cpu_threads(config))
     columns = list(dict.fromkeys(s.column for s in config.specs))
     types = config.output_types()
     table = _source_table(df, columns)
@@ -593,6 +640,7 @@ def add_tokens(
     device: str | torch.device | None = None,
     codec_factory: CodecFactory = default_codec_factory,
     preload: bool = True,
+    cpu_threads: int | None = None,
 ) -> lsdb.Catalog:
     """Lazily add AION token columns to an LSDB catalog.
 
@@ -623,6 +671,11 @@ def add_tokens(
         device: force a torch device on every worker (default: each worker's own GPU,
             see :func:`worker_device`).
         codec_factory: builds the codec manager on a device (tests pass a fake).
+        cpu_threads: CPU threads for pyarrow and torch in each Dask worker. Default:
+            the worker's share of its host (its CPU affinity under ``srun -c N``,
+            otherwise the host's cores divided by its workers). Dask itself would leave
+            pyarrow and torch on a single thread. Outside Dask, nothing is changed
+            unless this is set.
         preload: load the codecs now so that download or weight errors surface before
             any data is read: on every worker through :class:`AionCodecPlugin` if a
             ``distributed`` client is active, otherwise in this process (which is where
@@ -645,6 +698,11 @@ def add_tokens(
     if drop_source is not None:
         resolved = [dataclasses.replace(s, drop_source=drop_source) for s in resolved]
         resolved = resolve_modalities(schema, resolved, catalog_name=catalog.name)  # clashes
+    client = _distributed_client()
+    workers_per_host: dict[str, int] = {}
+    if client is not None:
+        for info in client.scheduler_info(n_workers=-1)["workers"].values():
+            workers_per_host[info["host"]] = workers_per_host.get(info["host"], 0) + 1
     config = TokenizeConfig(
         specs=tuple(resolved),
         token_dtype=dtype.name,
@@ -652,11 +710,12 @@ def add_tokens(
         batch_size=batch_size,
         device=None if device is None else str(device),
         codec_factory=codec_factory,
+        cpu_threads=cpu_threads,
+        workers_per_host=tuple(sorted(workers_per_host.items())),
     )
     log.info("add_tokens: %s", "; ".join(map(str, resolved)))
 
     if preload:
-        client = _distributed_client()
         if client is not None:
             client.register_plugin(AionCodecPlugin(config))
         else:

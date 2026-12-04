@@ -250,6 +250,49 @@ def test_codec_built_once_per_worker_distributed(lsdb_catalog):
         assert len(CountingCodecs.created) == n_workers  # no per-partition builds
 
 
+class ThreadRecordingCodecs(FakeCodecManager):
+    threads: ClassVar[list[int]] = []
+
+    def encode(self, *modalities):
+        import torch
+
+        ThreadRecordingCodecs.threads.append(torch.get_num_threads())
+        return super().encode(*modalities)
+
+
+def test_cpu_threads_in_dask_workers(lsdb_catalog):
+    import os
+
+    import torch
+
+    distributed = pytest.importorskip("distributed")
+    from aion_hats.lsdb_tokenize import TokenizeConfig, worker_cpu_threads
+
+    assert worker_cpu_threads(TokenizeConfig(specs=())) is None  # not a worker: leave as is
+    assert worker_cpu_threads(TokenizeConfig(specs=(), cpu_threads=3)) == 3
+    saved = pa.cpu_count(), torch.get_num_threads()
+    ThreadRecordingCodecs.threads.clear()
+    try:
+        with (
+            distributed.LocalCluster(
+                n_workers=2, threads_per_worker=1, processes=False, dashboard_address=None
+            ) as cluster,
+            distributed.Client(cluster),
+        ):
+            # Dask would leave torch on 1 thread in tasks; each worker gets half the cores
+            expected = max(1, (os.cpu_count() or 1) // 2)
+            if hasattr(os, "sched_getaffinity") and len(os.sched_getaffinity(0)) < (
+                os.cpu_count() or 1
+            ):
+                expected = len(os.sched_getaffinity(0))
+            tokenized(lsdb_catalog, ["image"], codec_factory=ThreadRecordingCodecs).compute()
+            assert ThreadRecordingCodecs.threads
+            assert set(ThreadRecordingCodecs.threads) == {expected}
+    finally:
+        pa.set_cpu_count(saved[0])
+        torch.set_num_threads(saved[1])
+
+
 def test_drop_source_removes_only_sources(lsdb_catalog):
     base = open_cat(lsdb_catalog)
     kept = tokenized(lsdb_catalog)
