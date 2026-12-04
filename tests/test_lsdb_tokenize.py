@@ -6,6 +6,7 @@ from typing import ClassVar
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 from aion.modalities import LegacySurveyImage
@@ -282,9 +283,14 @@ def test_provenance_survives_catalog_operations(lsdb_catalog, lsdb_desi_catalog)
     cat = tokenized(lsdb_catalog, ["image"])
     assert set(provenance_from_properties(cat[["tok_image", "ra", "dec"]])) == {"tok_image"}
     assert set(provenance_from_properties(cat.map_partitions(lambda df: df))) == {"tok_image"}
-    matched = cat.crossmatch(open_cat(lsdb_desi_catalog), radius_arcsec=1.0)
-    # crossmatch builds new properties from the left catalog: record what happens
-    assert set(provenance_from_properties(matched)) in ({"tok_image"}, set())
+    desi = add_tokens(
+        open_cat(lsdb_desi_catalog), ["spectrum=DESISpectrum"], codec_factory=FakeCodecManager
+    )
+    matched = cat.crossmatch(desi, radius_arcsec=1.0, suffix_method="overlapping_columns")
+    # Finding: a crossmatch keeps the LEFT catalog's properties only; the right side's
+    # token provenance is lost (and with suffixed columns the keys no longer match).
+    assert set(provenance_from_properties(matched)) == {"tok_image"}
+    assert "tok_spectrum_desi" in matched.columns
 
 
 def test_tensor_round_trip_without_nulls(lsdb_catalog, tmp_path):
@@ -314,3 +320,37 @@ def test_auto_detection_and_lazyness(lsdb_catalog, tmp_path):
     assert FakeCodecManager is not None and not list(tmp_path.iterdir())
     with pytest.raises(ValueError, match="token_storage"):
         add_tokens(open_cat(lsdb_catalog), ["image"], token_storage="dense")
+
+
+def test_compare_with_v1_script(lsdb_catalog, tmp_path, fake_codecs, monkeypatch, capsys):
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).parents[1] / "scripts" / "compare_with_v1.py"
+    spec = importlib.util.spec_from_file_location("compare_with_v1", path)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    monkeypatch.setattr("aion.codecs.CodecManager", lambda device: fake_codecs)
+
+    v1_out = tmp_path / "v1"
+    tokenize_catalog(
+        lsdb_catalog,
+        v1_out,
+        ["image", "flux_g"],
+        codec_manager=fake_codecs,
+        device="cpu",
+        max_rows=12,
+        progress=False,
+    )
+    args = [str(lsdb_catalog), str(v1_out), "--device", "cpu"]
+    assert script.main([*args, "--v2-output", str(tmp_path / "v2")]) == 0
+    assert "OK: v2 matches v1" in capsys.readouterr().out
+
+    # a corrupted v1 token is reported and fails the run
+    part = next((v1_out / "dataset").glob("Norder=*/*/*.parquet"))
+    table = pq.read_table(part)
+    index = table.schema.get_field_index("tok_flux_g")
+    table = table.set_column(index, "tok_flux_g", pc.add(table.column(index), 1))
+    pq.write_table(table, part)
+    assert script.main([*args, "--v2-output", str(tmp_path / "v2b")]) == 1
+    assert "token 'tok_flux_g' differs" in capsys.readouterr().out
