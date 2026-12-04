@@ -177,11 +177,11 @@ cells = [
     md(
         "## 6. At scale\n\n"
         "With a Dask cluster, `add_tokens` registers a worker plugin that loads the codecs once\n"
-        "per worker, on that worker's GPU. Run one single-threaded worker per GPU, then use the\n"
+        "per worker, on that worker's GPU. Run one worker (2 threads) per GPU, then use the\n"
         "same code on the whole catalog:\n\n"
         "```python\n"
         "from dask.distributed import Client\n\n"
-        'client = Client(scheduler_file="sched.json")  # one `dask worker --nthreads 1` per GPU\n'
+        'client = Client(scheduler_file="sched.json")  # one `dask worker --nthreads 2` per GPU\n'
         f'catalog = lsdb.open_catalog("hf://datasets/{DATASET_ID}",\n'
         '                             columns=["image", "object_id", "ra", "dec"])\n'
         'add_tokens(catalog, ["image"], batch_size=256, drop_source=True).write_catalog(\n'

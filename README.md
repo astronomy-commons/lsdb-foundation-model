@@ -136,15 +136,16 @@ tok.cone_search(ra=150.0, dec=2.2, radius_arcsec=600).compute()      # ... or ju
 Codecs are loaded once per worker process, on the GPU that worker sees. If a
 `distributed` client is active, `add_tokens` registers a worker plugin that loads them on
 every worker immediately, so a download or weights error is raised before any data is read.
-Use one process and one thread per GPU (same allocation as the `srun` example above;
-untested on Perlmutter):
+Use one worker process per GPU, with 2 threads so that reading the next partition overlaps
+encoding the current one (same allocation as the `srun` example above; untested on
+Perlmutter):
 
 ```bash
 #SBATCH -C gpu -N 4 --ntasks-per-node=4 --gpus-per-task=1 -c 32 -t 12:00:00
 export HF_HOME=$SCRATCH/hf_cache
 dask scheduler --scheduler-file $SCRATCH/sched.json &          # on the first node
 srun dask worker --scheduler-file $SCRATCH/sched.json \
-    --nworkers 1 --nthreads 1 --memory-limit 0 &                # 16 workers, 1 GPU each
+    --nworkers 1 --nthreads 2 --memory-limit 0 &                # 16 workers, 1 GPU each
 python my_tokenize.py   # Client(scheduler_file=...), add_tokens(...), write_catalog(...)
 ```
 
@@ -153,7 +154,13 @@ Each task sees a single GPU, so every worker uses `cuda:0`. Workers started with
 `LOCAL_RANK`) or the integer worker name, modulo the number of GPUs. Never run two GPUs in one
 process: AION caches codec modules process-wide.
 
-Memory and overlap, measured on CPU with the fake codec (lsdb 0.10.4 and 0.12.0 gave the same results):
+Dask starts workers with `OMP_NUM_THREADS=1`, which would leave pyarrow (reads) and torch on a
+single CPU thread. `add_tokens` gives each worker its share of the CPU instead: its CPU
+affinity under `srun -c 32`, otherwise the host's cores divided by its workers. Override with
+`add_tokens(..., cpu_threads=N)`.
+
+Memory and overlap, measured on CPU with a fake codec (lsdb 0.10.4 and 0.12.0 gave the same
+results):
 
 - Converting a partition to Arrow is zero-copy. Batching adds about 6–8% of the partition's
   in-memory size, e.g. +40–50 MiB for a 590 MiB partition of 1,500 4x160x160 float32 cutouts.
@@ -162,6 +169,34 @@ Memory and overlap, measured on CPU with the fake codec (lsdb 0.10.4 and 0.12.0 
   reads ran during encoding (codec calls stay serialized), but all 3 test partitions were
   read up front. Budget about (threads + 1) x partition size per worker. Assuming a 2 GB
   Legacy Survey partition is 2.5–3 GB in memory (an estimate), that is 6–9 GB per worker.
+
+### Speed compared with v1
+
+`scripts/benchmark_v1_v2.py` times both on the same partitions and the same codec, writing the
+same output. On an M1 Pro laptop, with a synthetic catalog of 4 partitions x 1,000
+Legacy-Survey-sized cutouts on a warm local disk, one process each (rows/s; v2 excludes its
+~1.5 s of setup):
+
+| Codec | v1 | v2, 1 worker x 1 thread | v2, 1 worker x 2 threads |
+| --- | --- | --- | --- |
+| none (read, convert and write only) | ~1,500 | ~1,750–2,350 | |
+| simulated GPU, 20 ms per 64-row batch | ~1,450 | ~1,100–1,200 | ~1,550–1,750 |
+| real AION codec on CPU (400 rows) | 8 | 7 | 8 |
+
+- The pipelines cost about the same. v2 reads a whole partition in one multithreaded call,
+  while v1 streams it in batches.
+- v1 overlaps reading with encoding in a prefetch thread. v2 overlaps them only with 2 threads
+  per worker; with 1 thread, encoding time adds to reading time.
+- Not measured: GPU encoding speed (which decides whether either pipeline is the bottleneck)
+  and remote reads. v1 downloads whole partition files in the background, while v2 reads
+  through fsspec. To compare on a GPU node:
+
+```bash
+uv run python scripts/benchmark_v1_v2.py run UniverseTBD/mmu_ssl_legacysurvey_north v1 \
+    --partitions 2 --device cuda:0 --batch-size 256
+uv run python scripts/benchmark_v1_v2.py run UniverseTBD/mmu_ssl_legacysurvey_north v2 \
+    --partitions 2 --workers 1 --threads 2 --batch-size 256
+```
 
 ### Demo only: feeding a training loop with lsdb-ml
 
