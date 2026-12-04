@@ -6,7 +6,9 @@ them with LSDB's own writer (the library itself never writes), re-opens both cat
 and compares them:
 
 * token columns must be bit-identical per object (joined on ``_healpix_29`` and the id
-  column), including which rows are null;
+  column): same null rows, same integer type and the same token values in the same
+  order. v1 stores image tokens as a nested list of 576, v2 by default as a 24x24
+  tensor; the tensor is compared in row-major order, which is the order AION uses;
 * every other column present in both must be equal (NaN == NaN);
 * both catalogs must have the same HEALPix partitions.
 
@@ -36,6 +38,7 @@ from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from aion_hats.catalog import _normalize_source
 from aion_hats.lsdb_tokenize import add_tokens
@@ -73,6 +76,34 @@ def columns_equal(a: pa.ChunkedArray, b: pa.ChunkedArray) -> bool:
     return a.equals(b)
 
 
+def flat_tokens(column: pa.ChunkedArray) -> tuple[np.ndarray, pa.DataType, np.ndarray]:
+    """(null mask, integer type, row-major values of the non-null rows) of a token column.
+
+    The same for the v1 nested layout (``struct<token: list<int>>``), a
+    ``fixed_shape_tensor`` and a single-token integer column.
+    """
+    column = column.combine_chunks()
+    present = column.filter(column.is_valid())
+    if isinstance(column.type, pa.FixedShapeTensorType):
+        values = pc.list_flatten(present.storage)
+    elif pa.types.is_struct(column.type):
+        values = pc.list_flatten(present.field(0))
+    else:
+        values = present
+    nulls = np.asarray(column.is_null().to_numpy(zero_copy_only=False))
+    return nulls, values.type, values.to_numpy(zero_copy_only=False)
+
+
+def tokens_equal(a: pa.ChunkedArray, b: pa.ChunkedArray) -> bool:
+    (null_a, type_a, val_a), (null_b, type_b, val_b) = flat_tokens(a), flat_tokens(b)
+    return (
+        type_a == type_b
+        and np.array_equal(null_a, null_b)
+        and val_a.shape == val_b.shape
+        and np.array_equal(val_a, val_b)
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("source", help="Source HATS catalog (path, hf:// URL or <org>/<name>)")
@@ -81,6 +112,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--device", help="torch device (default: this process's GPU, else CPU)")
     p.add_argument("--id-column", default="object_id")
+    p.add_argument(
+        "--token-storage",
+        choices=["auto", "nested", "tensor"],
+        default="auto",
+        help="v2 layout of multi-token columns (default: images as 24x24 tensors)",
+    )
     p.add_argument("--overwrite", action="store_true", help="Overwrite --v2-output")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -109,6 +146,7 @@ def main(argv: list[str] | None = None) -> int:
         specs,
         batch_size=args.batch_size,
         token_dtype=token_dtype,
+        token_storage=args.token_storage,
         drop_source=None,  # each spec's own setting, as recorded by v1
         device=args.device,
     )
@@ -135,12 +173,17 @@ def main(argv: list[str] | None = None) -> int:
         for name in a.column_names:
             if name not in b.column_names:
                 continue
-            kind = "token" if name in token_cols else "column"
-            if not columns_equal(a.column(name), b.column(name)):
-                problems.append(f"{kind} {name!r} differs ({a.column(name).type})")
-            elif kind == "token":
-                nulls = a.column(name).null_count
-                print(f"  {name}: identical, {a.num_rows - nulls} tokenized, {nulls} null")
+            if name in token_cols:
+                if not tokens_equal(a.column(name), b.column(name)):
+                    problems.append(f"token {name!r} differs")
+                else:
+                    nulls = a.column(name).null_count
+                    print(
+                        f"  {name}: identical tokens, {a.num_rows - nulls} tokenized, "
+                        f"{nulls} null (v2 type: {b.column(name).type})"
+                    )
+            elif not columns_equal(a.column(name), b.column(name)):
+                problems.append(f"column {name!r} differs ({a.column(name).type})")
 
     print(f"compared {a.num_rows} objects, {len(a.column_names)} columns, {len(pixels)} partitions")
     if problems:

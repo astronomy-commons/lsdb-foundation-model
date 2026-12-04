@@ -56,7 +56,7 @@ except ImportError:  # pragma: no cover
 
 log = logging.getLogger(__name__)
 
-TOKEN_STORAGES = ("nested", "tensor")
+TOKEN_STORAGES = ("auto", "nested", "tensor")
 TOKEN_DTYPES = ("int16", "int32", "int64")
 #: Key of the per-column provenance stored in Arrow field metadata.
 PROVENANCE_KEY = b"aion_hats"
@@ -80,14 +80,28 @@ def token_shape(spec: ModalitySpec) -> tuple[int, ...]:
     return (n,)
 
 
+def column_storage(spec: ModalitySpec, storage: str) -> str:
+    """Layout of one token column: ``"scalar"``, ``"nested"`` or ``"tensor"``.
+
+    ``storage="auto"`` makes image tokens tensors (they are a 2-D grid) and keeps the v1
+    nested layout for other multi-token modalities (spectra).
+    """
+    if spec.num_tokens == 1:
+        return "scalar"
+    if storage == "auto":
+        return "tensor" if spec.kind == "image" else "nested"
+    return storage
+
+
 def token_arrow_type(spec: ModalitySpec, token_dtype: np.dtype, storage: str) -> pa.DataType:
     """Arrow type of the token column of ``spec``.
 
     Single-token modalities are always a plain integer column. Multi-token ones are the
-    v1 nested ``struct<token: list<int>>`` (``storage="nested"``) or an Arrow
-    ``fixed_shape_tensor`` (``storage="tensor"``).
+    v1 nested ``struct<token: list<int>>`` or an Arrow ``fixed_shape_tensor``, chosen by
+    :func:`column_storage`. Image tensors are ``24x24``: AION flattens its 24x24 latent
+    grid row-major (``aion/codecs/image.py``), so the reshape restores the grid.
     """
-    if storage == "tensor" and spec.num_tokens > 1:
+    if column_storage(spec, storage) == "tensor":
         return pa.fixed_shape_tensor(pa.from_numpy_dtype(token_dtype), list(token_shape(spec)))
     return spec.arrow_type(token_dtype)
 
@@ -138,6 +152,10 @@ def _to_pandas_array(array: pa.Array):
         from nested_pandas.series.ext_array import NestedExtensionArray
 
         return NestedExtensionArray(array)
+    if isinstance(array.type, pa.FixedShapeTensorType):
+        from nested_pandas.tensors.ext_array import TensorExtensionArray
+
+        return TensorExtensionArray(array)
     return pd.arrays.ArrowExtensionArray(array)
 
 
@@ -160,7 +178,7 @@ class TokenizeConfig:
     Args:
         specs: the columns to tokenize.
         token_dtype: NumPy dtype name of the tokens (``int16``, ``int32`` or ``int64``).
-        token_storage: ``"nested"`` (v1 layout) or ``"tensor"``.
+        token_storage: ``"auto"``, ``"nested"`` (v1 layout) or ``"tensor"``.
         batch_size: rows per codec call inside a partition.
         device: explicit torch device, or ``None`` for the worker's own GPU.
         codec_factory: builds the codec manager on a device (a test double in tests).
@@ -168,7 +186,7 @@ class TokenizeConfig:
 
     specs: tuple[ModalitySpec, ...]
     token_dtype: str = "int64"
-    token_storage: str = "nested"
+    token_storage: str = "auto"
     batch_size: int = 64
     device: str | None = None
     codec_factory: CodecFactory = default_codec_factory
@@ -464,7 +482,7 @@ def token_provenance(config: TokenizeConfig) -> dict[str, dict[str, Any]]:
             "token_dtype": str(dtype),
             "num_tokens": spec.num_tokens,
             "token_shape": list(token_shape(spec)) if spec.num_tokens > 1 else [],
-            "storage": "scalar" if spec.num_tokens == 1 else config.token_storage,
+            "storage": column_storage(spec, config.token_storage),
             "arrow_type": str(arrow_type),
             **_cached_weights(spec.modality),
         }
@@ -565,7 +583,7 @@ def add_tokens(
     *,
     batch_size: int = 64,
     token_dtype: str | np.dtype = "int64",
-    token_storage: str = "nested",
+    token_storage: str = "auto",
     drop_source: bool | None = False,
     device: str | torch.device | None = None,
     codec_factory: CodecFactory = default_codec_factory,
@@ -589,9 +607,11 @@ def add_tokens(
         batch_size: rows per codec call inside a partition (bounds GPU memory).
         token_dtype: ``"int16"``, ``"int32"`` or ``"int64"`` (default, as v1).
             A token that does not fit raises instead of wrapping around.
-        token_storage: ``"nested"`` (default; ``nested<token: [int]>``, identical to v1)
-            or ``"tensor"`` (Arrow ``fixed_shape_tensor``, ``24x24`` for images, ``(n,)``
-            for spectra). Single-token scalars are plain integers either way.
+        token_storage: ``"auto"`` (default): image tokens as ``24x24`` tensor columns
+            (nested-pandas ``TensorDtype``, Arrow ``fixed_shape_tensor``), spectra as
+            ``nested<token: [int]>`` like v1. ``"nested"``: every multi-token column as
+            in v1. ``"tensor"``: every multi-token column as a tensor (spectra
+            ``(273,)``). Single-token scalars are plain integers either way.
         drop_source: ``True`` drops every tokenized source column, ``False`` (default)
             keeps every column, ``None`` follows each spec like v1 (images and spectra
             dropped, scalars kept next to their token).

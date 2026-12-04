@@ -79,6 +79,24 @@ def assert_tables_equal(a: pa.Table, b: pa.Table) -> None:
             assert x.equals(y), name
 
 
+def flat_tokens(column) -> tuple[np.ndarray, np.ndarray]:
+    """(null mask, row-major token values of the non-null rows) of a token column.
+
+    Works for the v1 nested layout and for tensors, so the two can be compared.
+    """
+    column = column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column
+    valid = column.is_valid()
+    present = column.filter(valid)
+    if isinstance(column.type, pa.FixedShapeTensorType):
+        values = pc.list_flatten(present.storage)
+    elif pa.types.is_struct(column.type):
+        values = pc.list_flatten(present.field(0))
+    else:  # single-token scalar
+        values = present
+    values = values.to_numpy(zero_copy_only=False)
+    return np.asarray(column.is_null().to_numpy(zero_copy_only=False)), values
+
+
 def open_cat(path, **kwargs):
     return lsdb.open_catalog(path, **kwargs)
 
@@ -104,14 +122,21 @@ def test_add_tokens_matches_v1(lsdb_catalog, tmp_path, fake_codecs):
     )
     assert summary.ok
     v1 = open_cat(v1_out)
-    v2 = tokenized(lsdb_catalog, drop_source=None, batch_size=5)  # v1's per-spec default
-
+    # with v1's layout and per-spec drop_source, v2 is v1 exactly: same schema, same bytes
+    v2 = tokenized(lsdb_catalog, drop_source=None, batch_size=5, token_storage="nested")
     assert v2.get_healpix_pixels() == v1.get_healpix_pixels()
     assert list(v2.columns) == list(v1.columns)
     assert v2.dtypes.to_dict() == v1.dtypes.to_dict()
     a, b = as_arrow(v1.compute()), as_arrow(v2.compute())
     assert a.num_rows == TOTAL_ROWS
     assert_tables_equal(a, b)
+
+    # the default layout (image tensors) holds the same tokens in the same order
+    c = as_arrow(tokenized(lsdb_catalog, drop_source=None, batch_size=5).compute())
+    assert str(c.schema.field("tok_image").type).startswith("extension<arrow.fixed_shape_tensor")
+    for name in TOKEN_COLUMNS:
+        for x, y in zip(flat_tokens(a.column(name)), flat_tokens(c.column(name)), strict=True):
+            np.testing.assert_array_equal(x, y)
 
 
 def test_missing_inputs_become_null(lsdb_catalog):
@@ -121,10 +146,12 @@ def test_missing_inputs_become_null(lsdb_catalog):
     assert df["tok_flux_g"].isna().sum() == len(PARTITIONS)
     assert not df["tok_spectrum_desi"].isna().any()
     assert (df["tok_image"].isna() == df["image"].isna()).all()
-    assert df["tok_image.token"].shape[0] == (TOTAL_ROWS - 3) * LegacySurveyImage.num_tokens
+    assert all(t.shape == (24, 24) for t in df["tok_image"].dropna())
+    nested = tokenized(lsdb_catalog, ["image"], token_storage="nested").compute()
+    assert nested["tok_image.token"].shape[0] == (TOTAL_ROWS - 3) * LegacySurveyImage.num_tokens
 
 
-@pytest.mark.parametrize("storage", ["nested", "tensor"])
+@pytest.mark.parametrize("storage", ["auto", "nested", "tensor"])
 @pytest.mark.parametrize("drop_source", [False, True])
 def test_meta_matches_computed(lsdb_catalog, storage, drop_source):
     cat = tokenized(lsdb_catalog, token_storage=storage, drop_source=drop_source)
@@ -133,23 +160,27 @@ def test_meta_matches_computed(lsdb_catalog, storage, drop_source):
     assert df.dtypes.to_dict() == cat.meta.dtypes.to_dict()
     assert df.index.name == cat.meta.index.name and df.index.dtype == cat.meta.index.dtype
     assert cat.hc_structure.schema.names[: len(df.columns)] == list(df.columns)
-    if storage == "tensor":
-        assert isinstance(cat.dtypes["tok_image"].pyarrow_dtype, pa.FixedShapeTensorType)
-        assert cat.dtypes["tok_image"].pyarrow_dtype.shape == [24, 24]
-        assert cat.dtypes["tok_spectrum_desi"].pyarrow_dtype.shape == [273]
-        assert str(cat.dtypes["tok_flux_g"]) == "int64[pyarrow]"
+    expected = {
+        "auto": ("tensor[int64, (24, 24)]", "nested<token: [int64]>"),
+        "nested": ("nested<token: [int64]>", "nested<token: [int64]>"),
+        "tensor": ("tensor[int64, (24, 24)]", "tensor[int64, (273,)]"),
+    }[storage]
+    assert (str(cat.dtypes["tok_image"]), str(cat.dtypes["tok_spectrum_desi"])) == expected
+    assert str(cat.dtypes["tok_flux_g"]) == "int64[pyarrow]"
 
 
 def test_tensor_storage_has_same_tokens(lsdb_catalog):
-    nested = as_arrow(tokenized(lsdb_catalog).compute())
+    nested = as_arrow(tokenized(lsdb_catalog, token_storage="nested").compute())
     tensor = as_arrow(tokenized(lsdb_catalog, token_storage="tensor").compute())
     for name in ("tok_image", "tok_spectrum_desi"):
-        n, t = nested.column(name).combine_chunks(), tensor.column(name).combine_chunks()
-        assert n.is_null().equals(t.is_null())
-        valid = n.is_valid()
-        flat_n = n.filter(valid).field(0).flatten().to_numpy()
-        flat_t = t.filter(valid).storage.flatten().to_numpy()
-        np.testing.assert_array_equal(flat_n, flat_t)
+        for x, y in zip(flat_tokens(nested[name]), flat_tokens(tensor[name]), strict=True):
+            np.testing.assert_array_equal(x, y)
+    # each image tensor is the v1 token list reshaped row-major to the 24x24 grid
+    df_n = tokenized(lsdb_catalog, ["image"], token_storage="nested").compute()
+    df_t = tokenized(lsdb_catalog, ["image"]).compute()
+    for i in np.flatnonzero(~df_t["tok_image"].isna().to_numpy())[:3]:
+        flat = df_n["tok_image"].iloc[i]["token"].to_numpy()
+        np.testing.assert_array_equal(df_t["tok_image"].iloc[i], flat.reshape(24, 24))
 
 
 def test_batch_size_does_not_change_tokens(lsdb_catalog):
@@ -160,9 +191,12 @@ def test_batch_size_does_not_change_tokens(lsdb_catalog):
 
 def test_token_dtype(lsdb_catalog):
     cat = tokenized(lsdb_catalog, token_dtype="int16")
-    assert str(cat.dtypes["tok_image"]) == "nested<token: [int16]>"
+    assert str(cat.dtypes["tok_image"]) == "tensor[int16, (24, 24)]"
+    assert str(cat.dtypes["tok_spectrum_desi"]) == "nested<token: [int16]>"
     assert str(cat.dtypes["tok_flux_g"]) == "int16[pyarrow]"
-    assert cat.compute()["tok_image.token"].dtype == pd.ArrowDtype(pa.int16())
+    df = cat.compute()
+    assert df["tok_image"].dropna().iloc[0].dtype == np.int16
+    assert df["tok_spectrum_desi.token"].dtype == pd.ArrowDtype(pa.int16())
     with pytest.raises(ValueError, match="token_dtype"):
         tokenized(lsdb_catalog, token_dtype="float32")
     too_big = tokenized(lsdb_catalog, ["image"], token_dtype="int16", codec_factory=OverflowCodecs)
@@ -302,12 +336,10 @@ def test_tensor_round_trip_without_nulls(lsdb_catalog, tmp_path):
     assert_tables_equal(as_arrow(back.compute()), as_arrow(cat.compute()))
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="pyarrow writes null fixed-size-list rows to parquet but cannot read them back",
-)
 def test_tensor_round_trip_with_nulls(lsdb_catalog, tmp_path):
-    cat = tokenized(lsdb_catalog, ["image"], token_storage="tensor", drop_source=True)
+    # needs pyarrow >= 26: older versions wrote null tensor rows they could not read back
+    cat = tokenized(lsdb_catalog, ["image"], drop_source=True)
+    assert cat.compute()["tok_image"].isna().sum() == len(PARTITIONS)
     out = tmp_path / "tensor_nulls"
     cat.write_catalog(out, as_collection=False, progress_bar=False)
     assert_tables_equal(as_arrow(open_cat(out).compute()), as_arrow(cat.compute()))
