@@ -400,7 +400,12 @@ def tokenize_frame(df: npd.NestedFrame, config: TokenizeConfig) -> npd.NestedFra
         holder = get_worker_codecs(config.codec_factory, config.device)
         tokenizer = holder.tokenizer(config)
         chunks: dict[str, list[pa.Array]] = {name: [] for name in types}
-        for batch in table.to_batches(max_chunksize=config.batch_size):
+        for start in range(0, table.num_rows, config.batch_size):
+            # Exact batch_size rows per codec call. table.to_batches(max_chunksize=...)
+            # would only split chunks, and a partition read from parquet has one chunk
+            # per row group, so small row groups would give small codec calls. Combining
+            # a slice copies only when it spans row groups, i.e. at most one batch.
+            batch = table.slice(start, config.batch_size).combine_chunks().to_batches()[0]
             if holder.device.type == "cpu":
                 # The image adapter cleans NaNs in place (torch.nan_to_num_); on CPU its
                 # tensor is a zero-copy view of this partition's Arrow buffers, so it

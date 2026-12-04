@@ -1,6 +1,7 @@
 """Tests of the experimental LSDB-native path (``aion_hats.lsdb_tokenize``)."""
 
 import json
+import math
 from typing import ClassVar
 
 import numpy as np
@@ -187,6 +188,26 @@ def test_batch_size_does_not_change_tokens(lsdb_catalog):
     results = [as_arrow(tokenized(lsdb_catalog, batch_size=b).compute()) for b in (1, 3, 1000)]
     for other in results[1:]:
         assert_tables_equal(other, results[0])
+
+
+class BatchRecordingCodecs(FakeCodecManager):
+    sizes: ClassVar[list[int]] = []
+
+    def encode(self, *modalities):
+        BatchRecordingCodecs.sizes.append(len(modalities[0].flux))
+        return super().encode(*modalities)
+
+
+def test_batch_size_spans_row_groups(lsdb_catalog):
+    # the fixture's parquet files have 4-row row groups: batches must still be batch_size
+    BatchRecordingCodecs.sizes.clear()
+    cat = tokenized(lsdb_catalog, ["image"], batch_size=6, codec_factory=BatchRecordingCodecs)
+    cat.compute()
+    sizes = BatchRecordingCodecs.sizes
+    # partitions of 10, 7 and 5 rows -> 2 + 2 + 1 batches of at most 6 rows (with 4-row
+    # batches there would be 3 + 2 + 2); the 3 missing images are not encoded
+    assert len(sizes) == sum(math.ceil(n / 6) for n in PARTITIONS.values())
+    assert max(sizes) <= 6 and sum(sizes) == TOTAL_ROWS - len(PARTITIONS)
 
 
 def test_token_dtype(lsdb_catalog):
