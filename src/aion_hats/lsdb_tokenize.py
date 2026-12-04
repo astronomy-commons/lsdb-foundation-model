@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import torch
 
 from . import __version__
@@ -91,10 +92,32 @@ def token_arrow_type(spec: ModalitySpec, token_dtype: np.dtype, storage: str) ->
     return spec.arrow_type(token_dtype)
 
 
+def _compact_nested(array: pa.StructArray) -> pa.StructArray:
+    """Rebuild a ``struct<token: list>`` column so that null rows own no list values.
+
+    ``tokens_to_arrow`` casts a fixed-size list to a list, which leaves every null row
+    backed by ``num_tokens`` hidden values. Parquet normalises that away (so v1 output is
+    fine), but nested-pandas reads the raw buffers in memory and its flat view
+    (``df["tok_image.token"]``) would then fail.
+    """
+    valid = np.asarray(array.is_valid().to_numpy(zero_copy_only=False), dtype=bool)
+    if valid.all():
+        return array
+    field = array.type.field(0)
+    lists = array.field(0).filter(pa.array(valid))
+    lengths = np.zeros(len(array), dtype=np.int64)
+    lengths[valid] = np.asarray(pc.list_value_length(lists).to_numpy(), dtype=np.int64)
+    offsets = pa.array(np.concatenate([[0], np.cumsum(lengths)]).astype(np.int32))
+    mask = pa.array(~valid)
+    values = pc.list_flatten(lists)
+    compact = pa.ListArray.from_arrays(offsets, values, type=field.type, mask=mask)
+    return pa.StructArray.from_arrays([compact], fields=[field], mask=mask)
+
+
 def _to_storage(array: pa.Array, arrow_type: pa.DataType) -> pa.Array:
     """Convert a v1-layout token column (nested struct or int) to ``arrow_type``."""
     if array.type == arrow_type:
-        return array
+        return _compact_nested(array) if pa.types.is_struct(arrow_type) else array
     if isinstance(arrow_type, pa.FixedShapeTensorType):
         lists = array.field(0)  # struct<token: list<int>> -> list<int>
         size = math.prod(arrow_type.shape)
@@ -360,6 +383,11 @@ def tokenize_frame(df: npd.NestedFrame, config: TokenizeConfig) -> npd.NestedFra
         tokenizer = holder.tokenizer(config)
         chunks: dict[str, list[pa.Array]] = {name: [] for name in types}
         for batch in table.to_batches(max_chunksize=config.batch_size):
+            if holder.device.type == "cpu":
+                # The image adapter cleans NaNs in place (torch.nan_to_num_); on CPU its
+                # tensor is a zero-copy view of this partition's Arrow buffers, so it
+                # would rewrite the caller's data. Copy one batch at a time to avoid it.
+                batch = batch.take(pa.array(np.arange(batch.num_rows)))
             prepared = tokenizer.prepare_batch(batch)  # CPU work, host-to-device copies
             with holder.encode_lock:  # one codec call at a time on this worker's GPU
                 out = tokenizer.encode_prepared(prepared)
@@ -538,7 +566,7 @@ def add_tokens(
     batch_size: int = 64,
     token_dtype: str | np.dtype = "int64",
     token_storage: str = "nested",
-    drop_source: bool = False,
+    drop_source: bool | None = False,
     device: str | torch.device | None = None,
     codec_factory: CodecFactory = default_codec_factory,
     preload: bool = True,
@@ -564,8 +592,9 @@ def add_tokens(
         token_storage: ``"nested"`` (default; ``nested<token: [int]>``, identical to v1)
             or ``"tensor"`` (Arrow ``fixed_shape_tensor``, ``24x24`` for images, ``(n,)``
             for spectra). Single-token scalars are plain integers either way.
-        drop_source: drop the tokenized source columns from the output (default: keep
-            every column, unlike v1 which drops images and spectra).
+        drop_source: ``True`` drops every tokenized source column, ``False`` (default)
+            keeps every column, ``None`` follows each spec like v1 (images and spectra
+            dropped, scalars kept next to their token).
         device: force a torch device on every worker (default: each worker's own GPU,
             see :func:`worker_device`).
         codec_factory: builds the codec manager on a device (tests pass a fake).
@@ -588,8 +617,9 @@ def add_tokens(
 
     schema = _arrow_schema(catalog.meta)
     resolved = resolve_modalities(schema, specs, catalog_name=catalog.name)
-    resolved = [dataclasses.replace(s, drop_source=drop_source) for s in resolved]
-    resolved = resolve_modalities(schema, resolved, catalog_name=catalog.name)  # re-check clashes
+    if drop_source is not None:
+        resolved = [dataclasses.replace(s, drop_source=drop_source) for s in resolved]
+        resolved = resolve_modalities(schema, resolved, catalog_name=catalog.name)  # clashes
     config = TokenizeConfig(
         specs=tuple(resolved),
         token_dtype=dtype.name,
