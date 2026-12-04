@@ -24,9 +24,9 @@ dev = [
     "matplotlib",
     "ruff",
     "datasets>=3.0",
-    "lsdb",
+    "lsdb>=0.12.0",
 ]
-lsdb = ["lsdb"]
+lsdb = ["lsdb>=0.12.0"]
 
 [project.scripts]
 aion-hats = "aion_hats.cli:main"
