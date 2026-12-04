@@ -115,3 +115,72 @@ class FakeCodecManager:
 @pytest.fixture
 def fake_codecs() -> FakeCodecManager:
     return FakeCodecManager()
+
+
+# --------------------------------------------------------------------------------------
+# LSDB-consistent catalogs (positions inside their partition), for the LSDB-native path.
+# LSDB filters rows by position in some operations (``catalog.partitions[...]``,
+# cone searches), so these catalogs place every row inside its HEALPix partition.
+# --------------------------------------------------------------------------------------
+
+
+def place_in_pixel(table: pa.Table, partition: Partition, seed: int) -> pa.Table:
+    """Replace ``ra``/``dec``/``_healpix_29`` with random positions inside ``partition``."""
+    from hats.pixel_math.healpix_shim import cdshealpix
+    from hats.pixel_math.spatial_index import compute_spatial_index
+
+    rng = np.random.default_rng(seed + 1000)
+    shift = 2 * (29 - partition.order)
+    ipix = (partition.pixel << shift) + rng.integers(0, 1 << shift, table.num_rows)
+    lon, lat = cdshealpix.nested.healpix_to_lonlat(ipix.astype(np.uint64), 29)
+    ra, dec = np.asarray(lon.deg, dtype=np.float64), np.asarray(lat.deg, dtype=np.float64)
+    index = compute_spatial_index(ra, dec)
+    table = table.set_column(table.schema.get_field_index("ra"), "ra", pa.array(ra))
+    table = table.set_column(table.schema.get_field_index("dec"), "dec", pa.array(dec))
+    return table.set_column(0, "_healpix_29", pa.array(index, pa.int64()))
+
+
+def write_hats(root: Path, tables: dict[Partition, pa.Table]) -> Path:
+    """Write ``tables`` as a HATS catalog named after ``root`` (v1 finalize for metadata)."""
+    for partition, table in tables.items():
+        path = root / "dataset" / partition.relpath
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(table.sort_by("_healpix_29"), path, row_group_size=4)
+    props = {
+        "obs_collection": root.name,
+        "dataproduct_type": "object",
+        "hats_nrows": sum(t.num_rows for t in tables.values()),
+        "hats_col_ra": "ra",
+        "hats_col_dec": "dec",
+        "hats_col_healpix": "_healpix_29",
+        "hats_col_healpix_order": 29,
+        "hats_max_rows": 8192,
+        "hats_order": max(p.order for p in tables),
+        "hats_skymap_order": 10,
+        "hats_estsize": 1234,
+    }
+    (root / "hats.properties").write_text(format_properties(props))
+    finalize_catalog(root, write_readme=False)
+    return root
+
+
+@pytest.fixture(scope="session")
+def lsdb_catalog(tmp_path_factory) -> Path:
+    """Same rows as :func:`synthetic_catalog`, with positions inside each partition."""
+    root = tmp_path_factory.mktemp("lsdb") / "mmu_test_legacysurvey"
+    tables = {
+        p: place_in_pixel(make_rows(n, seed), p, seed)
+        for seed, (p, n) in enumerate(PARTITIONS.items())
+    }
+    return write_hats(root, tables)
+
+
+@pytest.fixture(scope="session")
+def lsdb_desi_catalog(tmp_path_factory) -> Path:
+    """A second catalog (spectra only) at the same positions, to cross-match with."""
+    root = tmp_path_factory.mktemp("lsdb") / "mmu_test_desi"
+    tables = {}
+    for seed, (p, n) in enumerate(PARTITIONS.items()):
+        rows = place_in_pixel(make_rows(n, seed + 50), p, seed)  # same positions, new spectra
+        tables[p] = rows.select(["_healpix_29", "spectrum", "ra", "dec", "object_id"])
+    return write_hats(root, tables)
