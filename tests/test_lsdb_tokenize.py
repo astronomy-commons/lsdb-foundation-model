@@ -450,3 +450,25 @@ def test_compare_with_v1_script(lsdb_catalog, tmp_path, fake_codecs, monkeypatch
     pq.write_table(table, part)
     assert script.main([*args, "--v2-output", str(tmp_path / "v2b")]) == 1
     assert "token 'tok_flux_g' differs" in capsys.readouterr().out
+
+
+def test_benchmark_script(tmp_path, capsys):
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).parents[1] / "scripts" / "benchmark_v1_v2.py"
+    spec = importlib.util.spec_from_file_location("benchmark_v1_v2", path)
+    bench = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bench)
+
+    root = tmp_path / "mmu_bench_legacysurvey"
+    args = ["--partitions", "2", "--rows", "5", "--row-group-size", "2"]
+    assert bench.main(["make-catalog", str(root), *args]) == 0
+    results = []
+    for mode in ("v1", "v2"):
+        argv = ["run", str(root), mode, "--codec", "zero", "--device", "cpu"]
+        assert bench.main([*argv, "--batch-size", "3", "--output", str(tmp_path / mode)]) == 0
+        results.append(json.loads(capsys.readouterr().out.strip().splitlines()[-1]))
+    assert [r["rows"] for r in results] == [10, 10]
+    assert results[1]["setup_seconds"] is not None
+    assert lsdb.open_catalog(tmp_path / "v2").dtypes["tok_image"] is not None
