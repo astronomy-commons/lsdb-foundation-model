@@ -90,8 +90,10 @@ Notes:
 `aion_hats.lsdb_tokenize.add_tokens` is a spike of a lazy alternative to the pipeline above:
 it turns an `lsdb.Catalog` into another `lsdb.Catalog` with token columns added (via
 `Catalog.map_partitions`). It reads and writes nothing itself; what happens next is up to
-you. Token columns have the same names and types as v1 (`nested<token: [int64]>`, plain
-integers for scalars, nulls for missing inputs).
+you. It needs `lsdb>=0.12` (nested-pandas tensor columns) and pyarrow 26 or newer. Token
+columns have v1's names, and missing inputs become nulls. Image tokens are a `24x24` tensor
+per object (`tensor[int64, (24, 24)]`); spectra stay `nested<token: [int64]>` and scalars
+plain integers, as in v1.
 
 ```python
 import lsdb
@@ -113,11 +115,13 @@ tok.cone_search(ra=150.0, dec=2.2, radius_arcsec=600).compute()      # ... or ju
   follows v1 (images and spectra dropped, scalars kept).
 - `token_dtype` is `int16`, `int32` or `int64`; a token that does not fit raises an error
   instead of wrapping around.
-- `token_storage="tensor"` stores multi-token columns as Arrow `fixed_shape_tensor`
-  (`24x24` for images, `(273,)` for spectra). It computes and cross-matches fine, but
-  **pyarrow 25 writes null tensor rows to parquet and then cannot read the file back**, so do
-  not write tensor columns from catalogs with missing inputs. pandas also cannot print a frame
-  that contains one. `nested` (the default) has neither problem.
+- `token_storage`: `"auto"` (default) stores image tokens as nested-pandas tensor columns
+  (Arrow `fixed_shape_tensor`, `24x24`) and spectra as nested columns. `"tensor"` also makes
+  spectra tensors (`(273,)`), and `"nested"` reproduces v1's layout exactly. The image tensor is
+  AION's latent grid: the codec flattens its 24x24 grid row-major and decoding reshapes it back
+  the same way, so `tokens.reshape(-1)` is the sequence AION's model takes, and v1's list. Each
+  token covers 4x4 pixels of the 96x96 center crop. Rows with a missing image are null tensors,
+  which write and read back correctly with pyarrow 26 (pyarrow 25 could not read them back).
 - Provenance (AION version, weights repo/revision/SHA-256, band set, crop size, dtype, shape,
   layout) is stored as the `aion_hats_tokens` entry of the catalog's properties, which
   `write_catalog` writes to `hats.properties`. Arrow field metadata cannot be used: pandas,
@@ -146,10 +150,10 @@ Each task sees a single GPU, so every worker uses `cuda:0`. Workers started with
 `LOCAL_RANK`) or the integer worker name, modulo the number of GPUs. Never run two GPUs in one
 process: AION caches codec modules process-wide.
 
-Memory and overlap, measured on CPU with the fake codec:
+Memory and overlap, measured on CPU with the fake codec (lsdb 0.10.4 and 0.12.0 gave the same results):
 
-- Converting a partition to Arrow is zero-copy. Batching adds about 5–7% of the partition's
-  in-memory size, e.g. +30–40 MiB for a 590 MiB partition of 1,500 4x160x160 float32 cutouts.
+- Converting a partition to Arrow is zero-copy. Batching adds about 6–8% of the partition's
+  in-memory size, e.g. +40–50 MiB for a 590 MiB partition of 1,500 4x160x160 float32 cutouts.
 - Dask reads partitions as separate tasks and reads ahead. With 1 thread per worker, 2
   partitions were in memory at once, and reading never overlapped encoding. With 2 threads,
   reads ran during encoding (codec calls stay serialized), but all 3 test partitions were
